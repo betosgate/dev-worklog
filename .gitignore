@@ -1,0 +1,6 @@
+review/reports/
+review/archive/
+review/config.local.json
+*.bak-*
+Microsoft/
+test/last-run.txt

@@ -1,0 +1,14 @@
+{
+  "logRepo": "../../dev-worklog-logs-archive",
+  "projectRepos": [],
+  "allowlist": [],
+  "knownAccounts": [],
+  "ownerEmails": [],
+  "people": {},
+  "watchPatterns": [],
+  "ignorePathPatterns": ["/.claude/", "/tmp/", "/appdata/local/temp/", "/var/folders/", "/.dev-worklog/"],
+  "archiveDir": "archive",
+  "days": 14,
+  "idleMinutes": 15,
+  "fetchProjects": true
+}
