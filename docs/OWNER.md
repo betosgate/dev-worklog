@@ -13,6 +13,13 @@
 - Each developer installs the recorder once. Claude Code hooks write a record
   for every session start, prompt, tool step, stop and session end, and push it
   to their branch with plain fast-forward pushes (never force, never `main`).
+- Every 15 minutes an OS-scheduled sweep (LaunchAgent `com.devworklog.sweep`,
+  a crontab line, or the Windows task `DevWorklogSweep`) reads Claude Code's
+  session transcripts (`~/.claude/projects/**/*.jsonl`, and Claude Code
+  transcripts in the desktop app's folder if present) and records the prompts,
+  commands and file paths the hooks did not (in case hooks do not fire in VS Code
+  or the desktop app), marked `source: sweep`. It never reads assistant text or
+  file contents. Each sweep also pushes a heartbeat.
 - You keep an **archive clone** of the repository on your computer. The review
   tool fetches it, keeps a copy of everything it has ever seen, and builds one
   HTML report.
@@ -89,7 +96,9 @@ with the folder, remote, times and the session's prompts as evidence:
 saw before are gone) or deleted. The old copy is kept in the archive clone and
 its records are still shown in the report.
 
-**3. Other flags**: commit with no logged session; commits on a day with no
+**3. Other flags**: recorded only by sweep (info: the hooks did not fire on that
+surface, e.g. the desktop app); no heartbeat for 24 h+ while committing (the
+machine sent nothing, not even a heartbeat, before a commit); commit with no logged session; commits on a day with no
 log activity at all; commits but no `/start-day` stamp; UNSTAMPED sessions;
 night sessions (00:00 to 06:00, the developer's local time); recorder installed
 or **uninstalled**; a commit to the logs repository `main` by someone other than you.
@@ -98,11 +107,16 @@ or **uninstalled**; a commit to the logs repository `main` by someone other than
 repositories versus outside. Minutes count time between recorded steps, with
 gaps over 15 minutes capped (`idleMinutes`).
 
+**Machines**: per computer, the last record, the last heartbeat (red if older
+than 24 h), the recorder version, and whether the hooks and the 15-minute job
+are installed.
+
 **Claude accounts**: per day and per account, sessions, minutes, prompts and
 the people who used it, next to the per-person summary.
 
 **5. Daily detail**: per day and person, each session (start, end, duration,
-repository, branch, badges) with its full timeline of prompts, commands and
+repository, branch, Claude account, source `via hook` / `via sweep` and the
+surface such as `cli` or `claude-desktop` when the transcript names it, badges) with its full timeline of prompts, commands and
 files, and the commits matched to it (same repository, same person or email,
 from 15 minutes before the session to 60 minutes after).
 

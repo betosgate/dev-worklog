@@ -10,6 +10,8 @@ const ok = (cond, msg) => { if (cond) { pass++; console.log('  PASS ' + msg); } 
 const sh = (cmd, args, opt = {}) => cp.execFileSync(cmd, args, { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], ...opt }).trim();
 const git = (dir, ...a) => sh('git', ['-C', dir, ...a]);
 const P = (...a) => path.join(T, ...a);
+const TASK = 'DevWorklogSweepTest' + process.pid; // a real scheduled task is created for Bob and deleted at the end
+process.on('exit', () => { if (process.platform === 'win32') cp.spawnSync('schtasks', ['/delete', '/f', '/tn', TASK]); });
 const fwd = (p) => p.replace(/\\/g, '/');
 
 // ---------- fixture: the two repos as local bare repos ----------
@@ -38,7 +40,9 @@ function dev(id, email, host) {
   const gcfg = path.join(home, '.gitconfig');
   fs.writeFileSync(gcfg, `[user]\n\temail = ${email}\n\tname = ${id}\n`);
   const env = { ...process.env, HOME: home, USERPROFILE: home, GIT_CONFIG_GLOBAL: gcfg, DEV_WORKLOG_HOST: host,
-    DEV_WORKLOG_TOOL_URL: fwd(TOOLBARE), DEV_WORKLOG_LOGS_URL: fwd(BARE) }; // stand-ins for the github URLs baked into the installer
+    DEV_WORKLOG_TOOL_URL: fwd(TOOLBARE), DEV_WORKLOG_LOGS_URL: fwd(BARE), // stand-ins for the github URLs baked into the installer
+    APPDATA: path.join(home, 'AppData', 'Roaming'),                       // where the Claude desktop app keeps its data on Windows
+    DEV_WORKLOG_NO_SCHEDULER: '1' };                                       // no real scheduler entries, except Bob's test task below
   delete env.CLAUDE_CONFIG_DIR; delete env.DEV_WORKLOG_HOME; delete env.ANTHROPIC_API_KEY; delete env.ANTHROPIC_AUTH_TOKEN; delete env.CLAUDE_CODE_OAUTH_TOKEN;
   return { id, email, host, home, env, script: path.join(home, '.dev-worklog', 'recorder', 'worklog.js') };
 }
@@ -58,7 +62,9 @@ const oneLinerBash = (d) => sh('bash', ['-c', `git clone -q "${fwd(TOOLBARE)}" ~
 const outA = oneLinerBash(A); console.log(outA.split('\n').map((l) => '    ' + l).join('\n'));
 ok(/Self-test: hook wrote event OK; push to log repo OK/.test(outA), 'bash installer self-test passes (Alice)');
 if (process.platform === 'win32') {
-  const outB = sh('powershell', ['-NoProfile', '-Command', `$d="$HOME\\.dev-worklog\\tool"; if (Test-Path $d) { git -C $d pull -q } else { git clone -q '${TOOLBARE}' $d }; powershell -NoProfile -ExecutionPolicy Bypass -File "$d\\install\\install.ps1" -Logs '${BARE}' -Tool '${TOOLBARE}'`], { env: { ...B.env, DEV_WORKLOG_TOOL_URL: '', DEV_WORKLOG_LOGS_URL: '' }, cwd: T });
+  const outB = sh('powershell', ['-NoProfile', '-Command', `$d="$HOME\\.dev-worklog\\tool"; if (Test-Path $d) { git -C $d pull -q } else { git clone -q '${TOOLBARE}' $d }; powershell -NoProfile -ExecutionPolicy Bypass -File "$d\\install\\install.ps1" -Logs '${BARE}' -Tool '${TOOLBARE}'`], { env: { ...B.env, DEV_WORKLOG_TOOL_URL: '', DEV_WORKLOG_LOGS_URL: '', DEV_WORKLOG_NO_SCHEDULER: '', DEV_WORKLOG_TASK_NAME: TASK }, cwd: T });
+  console.log(outB.split('\n').filter((l) => /Schedul|WARNING/.test(l)).map((l) => '    ' + l).join('\n'));
+  ok(/Scheduled sweep every 15 minutes: Task Scheduler task/.test(outB) && cp.spawnSync('schtasks', ['/query', '/tn', TASK]).status === 0, 'Windows: 15-minute Task Scheduler task created (no admin)');
   ok(/push to log repo OK/.test(outB), 'PowerShell installer self-test passes (Bob)');
 } else ok(/push to log repo OK/.test(oneLinerBash(B)), 'bash installer self-test passes (Bob)');
 oneLinerBash(C);
@@ -159,6 +165,54 @@ ev(A, 'sessA3', PROJ, 'UserPromptSubmit', { prompt: 'second push' }); sh(process
 const ids = sh('git', ['-C', BARE, 'show', 'log/alice:' + files.split('\n')[0]]).split('\n').map((l) => JSON.parse(l).id);
 ok(+sh('git', ['-C', BARE, 'rev-list', '--count', 'log/alice']) === 2 && ids.length === new Set(ids).size && ids.length >= 17, `second push is a fast-forward commit, no duplicated events (${ids.length} events)`);
 
+// ---------- 3a. sweep: transcripts (desktop app / VS Code, where hooks may not fire) + heartbeat ----------
+// Fixture notes: the CLI transcript format below (type/sessionId/timestamp/cwd/gitBranch/entrypoint/isMeta,
+// message.content string or blocks, assistant tool_use {name,input}) is the one observed in ~/.claude/projects
+// on the dev machine (Windows, CLI). That machine has no Claude desktop app data (%APPDATA%\Claude absent), so the
+// desktop store below is a stand-in: any .jsonl there is used only if its lines have this same format.
+console.log('\n[3a] sweep');
+const nowZ = (m) => new Date(Date.now() - m * 60000).toISOString();
+const tline = (o) => JSON.stringify({ parentUuid: null, isSidechain: false, userType: 'external', version: '2.x', ...o });
+const tdir = path.join(A.home, '.claude', 'projects', 'C--work-app'); fs.mkdirSync(tdir, { recursive: true });
+fs.writeFileSync(path.join(tdir, 'sessD1.jsonl'), [
+  JSON.stringify({ type: 'session-owner', accountUuid: 'acc-alice', organizationUuid: 'org-Company', sessionId: 'sessD1' }),
+  tline({ type: 'user', sessionId: 'sessD1', uuid: 'u1', timestamp: nowZ(9), cwd: PROJ, gitBranch: 'feature/desk', entrypoint: 'claude-desktop', promptSource: 'typed', message: { role: 'user', content: 'desktop prompt about pricing' } }),
+  tline({ type: 'user', sessionId: 'sessD1', uuid: 'u2', timestamp: nowZ(9), cwd: PROJ, isMeta: true, entrypoint: 'claude-desktop', message: { role: 'user', content: 'META-NOT-A-PROMPT' } }),
+  tline({ type: 'assistant', sessionId: 'sessD1', uuid: 'a1', timestamp: nowZ(8), cwd: PROJ, gitBranch: 'feature/desk', entrypoint: 'claude-desktop', message: { role: 'assistant', content: [
+    { type: 'thinking', thinking: 'THINKING-NOT-LOGGED' }, { type: 'text', text: 'ASSISTANT-TEXT-NOT-LOGGED' },
+    { type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'npm test --token=abcd1234secret', description: 'x' } },
+    { type: 'tool_use', id: 't2', name: 'Edit', input: { file_path: path.join(PROJ, 'a.js'), old_string: 'FILE-CONTENT-NOT-LOGGED', new_string: 'FILE-CONTENT-NOT-LOGGED' } },
+    { type: 'tool_use', id: 't3', name: 'Read', input: { file_path: path.join(OFF, 'secret-plan.md') } }] } }),
+  tline({ type: 'user', sessionId: 'sessD1', uuid: 'u3', timestamp: nowZ(8), cwd: PROJ, entrypoint: 'claude-desktop', toolUseResult: {}, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'TOOL-OUTPUT-NOT-LOGGED' }] } }),
+  // the hooked session: the same prompt and command must not be recorded twice
+  tline({ type: 'user', sessionId: 'sessA1', uuid: 'u4', timestamp: nowZ(20), cwd: PROJ, entrypoint: 'cli', message: { role: 'user', content: 'Copy the approach from github.com/competitor/product please' } }),
+  tline({ type: 'assistant', sessionId: 'sessA1', uuid: 'a2', timestamp: nowZ(20), cwd: PROJ, entrypoint: 'cli', message: { role: 'assistant', content: [{ type: 'tool_use', id: 't4', name: 'Bash', input: { command: 'gh pr list -R otherco/thing' } }] } }),
+].join('\n') + '\n');
+const desk = process.platform === 'win32' ? path.join(A.env.APPDATA, 'Claude') : path.join(A.home, 'Library', 'Application Support', 'Claude');
+fs.mkdirSync(path.join(desk, 'claude-code-sessions', 'x'), { recursive: true }); fs.mkdirSync(path.join(desk, 'other'), { recursive: true });
+fs.writeFileSync(path.join(desk, 'claude-code-sessions', 'x', 'sessD2.jsonl'), tline({ type: 'user', sessionId: 'sessD2', uuid: 'u5', timestamp: nowZ(5), cwd: PROJ, entrypoint: 'claude-desktop', message: { role: 'user', content: [{ type: 'text', text: 'desktop store prompt' }] } }) + '\n');
+fs.writeFileSync(path.join(desk, 'other', 'telemetry.jsonl'), JSON.stringify({ foo: 1, prompt: 'UNKNOWN-FORMAT-NOT-READ' }) + '\n');
+const sw1 = JSON.parse(sh(process.execPath, [A.script, 'sweep'], { env: A.env })); console.log('    sweep 1: ' + JSON.stringify(sw1));
+const sw2 = JSON.parse(sh(process.execPath, [A.script, 'sweep'], { env: A.env })); console.log('    sweep 2: ' + JSON.stringify(sw2));
+const aLog = sh('git', ['-C', BARE, 'show', 'log/alice:' + files.split('\n')[0]]).split('\n').map((l) => JSON.parse(l));
+const swept = aLog.filter((e) => e.source === 'sweep' && e.event !== 'heartbeat');
+ok(swept.some((e) => e.payload.prompt === 'desktop prompt about pricing' && e.surface === 'claude-desktop' && e.branch === 'feature/desk' && e.session_id === 'sessD1'), 'sweep: prompt from a transcript, with surface, branch, session');
+ok(swept.some((e) => e.payload.command === 'npm test --token=[REDACTED]') && swept.some((e) => e.payload.tool === 'Edit' && /a\.js$/.test(e.payload.path)), 'sweep: Bash command (redacted) and edited file path');
+ok(swept.some((e) => e.payload.tool === 'Read' && e.payload.outside_root === true), 'sweep: file outside the repo marked');
+ok(swept.some((e) => e.payload.prompt === 'desktop store prompt'), 'sweep: Claude Code transcript in the desktop app folder read');
+const aAll = JSON.stringify(aLog);
+ok(!/ASSISTANT-TEXT|THINKING-NOT|FILE-CONTENT-NOT|TOOL-OUTPUT-NOT|META-NOT-A-PROMPT|UNKNOWN-FORMAT|abcd1234secret/.test(aAll), 'sweep: no assistant text, thinking, file contents, tool output, meta lines, unknown files, secrets');
+ok(sw1.skipped >= 1, 'sweep: unknown .jsonl format skipped');
+ok(aLog.filter((e) => e.payload.prompt === 'Copy the approach from github.com/competitor/product please').length === 1 && aLog.filter((e) => e.payload.command === 'gh pr list -R otherco/thing').length === 1, 'sweep: prompts/commands already recorded by hooks are not duplicated');
+ok(sw2.added === 0, 'sweep: second run adds nothing new');
+const hbs = aLog.filter((e) => e.event === 'heartbeat');
+ok(hbs.length === 2 && hbs[0].payload.version && hbs[0].payload.hooks_installed === true && typeof hbs[0].payload.scheduler === 'boolean' && hbs[0].host === 'alice-mbp', 'heartbeat pushed on every sweep (host, version, hooks, scheduler)');
+const { schedulerPlan } = require(A.script);
+const mac = schedulerPlan('darwin'), lin = schedulerPlan('linux'), win = schedulerPlan('win32');
+ok(/com\.devworklog\.sweep\.plist$/.test(mac.file) && /<key>StartInterval<\/key><integer>900<\/integer>/.test(mac.content) && /<string>sweep<\/string>/.test(mac.content), 'macOS plan: LaunchAgent plist, every 900 s');
+ok(/^\*\/15 \* \* \* \* ".*" ".*worklog\.js" sweep .*# dev-worklog-sweep$/.test(lin.line), 'Linux plan: crontab line every 15 min');
+ok(win.args.join(' ').includes('/sc minute /mo 15') && /wscript\.exe/.test(win.args.join(' ')), 'Windows plan: schtasks every 15 min, hidden window');
+
 // ---------- 3b. self-update from main ----------
 console.log('\n[3b] self-update');
 const instA = path.join(A.home, '.dev-worklog', 'recorder', 'worklog.js');
@@ -214,6 +268,10 @@ const sessArea = H1.slice(H1.indexOf('id="detail"'));
 ok(/Commits matched to this session[\s\S]*fix login/.test(sessArea), 'commit matched to the session');
 ok(/Commit with no logged session<\/span><\/td><td>app [0-9a-f]{8} 14:00 &quot;weekend work/.test(H1), 'flag: commit with no logged session');
 ok(/Commits but NO log activity at all/.test(H1), 'flag: commits on a day with no log activity');
+ok(/via sweep · claude-desktop/.test(H1) && /via hook/.test(H1), 'source (hook / sweep) and surface shown on sessions');
+ok(/Recorded only by sweep \(info\)<\/span><\/td><td>2 session\(s\)/.test(H1), 'info flag: recorded only by sweep');
+ok(/<td>Dave &lt;dave@company.com&gt;<\/td><td><span class="tag warn">No heartbeat for 24 h\+ while committing/.test(H1), 'flag: no heartbeat while committing');
+ok(/id="machines"/.test(H1) && /<td>alice-mbp<\/td><td>Alice<\/td>/.test(H1) && H1.includes('2026.12.01'), 'machines table: last heartbeat and recorder version');
 ok(/Commits but no \/start-day stamp/.test(H1), 'flag: commits without a stamp');
 ok(/Night session \(00:00-06:00\)/.test(H1), 'flag: night session');
 ok(/UNSTAMPED session/.test(H1), 'flag: UNSTAMPED session');
@@ -254,6 +312,11 @@ console.log('    ' + sh('bash', [path.join(ROOT, 'install', 'uninstall.sh')], { 
 const sC = JSON.parse(fs.readFileSync(path.join(C.home, '.claude', 'settings.json'), 'utf8'));
 ok(!JSON.stringify(sC).includes('worklog.js'), 'uninstall removes our hooks');
 ok(/"event":"uninstall"/.test(sh('git', ['-C', BARE, 'log', '-p', 'log/unstamped-carol-laptop'])), 'uninstall leaves a visible event in the log');
+
+if (process.platform === 'win32') {
+  sh('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(B.home, '.dev-worklog', 'tool', 'install', 'uninstall.ps1')], { env: { ...B.env, DEV_WORKLOG_NO_SCHEDULER: '', DEV_WORKLOG_TASK_NAME: TASK }, cwd: T });
+  ok(cp.spawnSync('schtasks', ['/query', '/tn', TASK]).status !== 0, 'Windows uninstall removes the scheduled task');
+}
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

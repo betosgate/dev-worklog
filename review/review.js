@@ -140,7 +140,7 @@ for (const r of cfg.projectRepos || []) {
 }
 
 // ---------- 5. sessions ----------
-const SYSTEM = new Set(['day_start', 'install', 'uninstall']);
+const SYSTEM = new Set(['day_start', 'install', 'uninstall', 'heartbeat']);
 const sessions = new Map(), system = [];
 for (const e of evs) {
   e.day = e.ts.slice(0, 10); e.person = personOfEvent(e); e.key = repoKey(e.remote);
@@ -161,6 +161,9 @@ for (const s of sessions.values()) {
   s.night = s.events.some((e) => +e.ts.slice(11, 13) < 6);
   const accts = [...new Map(s.events.filter((e) => e.claude_account).map((e) => [acctKey(e.claude_account), e.claude_account])).values()];
   s.accounts = accts.length ? accts : [{ type: 'unknown' }];
+  s.sources = [...new Set(s.events.map((e) => e.source || 'hook'))].sort();
+  s.surfaces = [...new Set(s.events.map((e) => e.surface).filter(Boolean))];
+  s.via = 'via ' + s.sources.join('+') + (s.surfaces.length ? ' · ' + s.surfaces.join(', ') : '');
   s.acctKey = acctKey(s.accounts[s.accounts.length - 1]); s.acctLabel = s.accounts.map(acctLabel).join(' + ');
   // minutes and prompts, inside vs outside the allowlist
   s.min = { in: 0, out: 0 }; s.pr = { in: 0, out: 0 };
@@ -212,6 +215,18 @@ const slot = (day, person) => {
 for (const s of SL) slot(s.day, s.person).sessions.push(s);
 for (const e of system) slot(e.day, e.person).system.push(e);
 for (const c of commits.values()) if (!c.session) slot(c.day, c.person).loose.push(c);
+// every record time per person (heartbeats included), for the heartbeat check
+const evTimes = new Map();
+for (const e of evs) { const p = e.person || personOfEvent(e); if (!evTimes.has(p)) evTimes.set(p, []); evTimes.get(p).push(Date.parse(e.ts)); }
+for (const v of evTimes.values()) v.sort((a, b) => a - b);
+// machines: last record and last heartbeat per host
+const machines = new Map();
+for (const e of evs) {
+  const m = machines.get(e.host) || { host: e.host, people: new Set(), last: null, hb: null };
+  m.people.add(e.person || personOfEvent(e)); m.last = e;
+  if (e.event === 'heartbeat') m.hb = e;
+  machines.set(e.host, m);
+}
 const otherFlags = [];
 const flag = (day, person, kind, text, anchor) => otherFlags.push({ day, person, kind, text, anchor });
 // the logs repo main should only ever hold the owner README: any commit there by someone else is a flag
@@ -234,7 +249,14 @@ for (const [day, people] of days) for (const [person, p] of people) {
   }
   if (dayCommits.length && !stamped) flag(day, person, 'Commits but no /start-day stamp', `${dayCommits.length} commit(s)`);
   if (dayCommits.length && !anyLog) flag(day, person, 'Commits but NO log activity at all', `${dayCommits.length} commit(s); the recorder was off or removed`);
-  for (const e of p.system) if (e.event !== 'day_start') flag(day, person, e.event === 'uninstall' ? 'Recorder UNINSTALLED' : 'Recorder installed', `${e.ts.slice(11, 16)} on ${e.host}`);
+  const sweepOnly = p.sessions.filter((s) => s.sources.length === 1 && s.sources[0] === 'sweep');
+  if (sweepOnly.length) flag(day, person, 'Recorded only by sweep (info)', `${sweepOnly.length} session(s) seen only in transcripts: hooks did not fire there${[...new Set(sweepOnly.flatMap((s) => s.surfaces))].length ? ' (surface: ' + [...new Set(sweepOnly.flatMap((s) => s.surfaces))].join(', ') + ')' : ''}`);
+  if (dayCommits.length) { // the machine must have sent something (at least a heartbeat) in the 24 h before each commit
+    const times = (evTimes.get(person) || []);
+    const late = dayCommits.map((c) => ({ c, last: times.filter((t) => t <= Math.max(...c.t) + 60000).pop() })).filter((x) => x.last === undefined || Math.max(...x.c.t) - x.last > 24 * 3600000);
+    if (late.length) flag(day, person, 'No heartbeat for 24 h+ while committing', `${late.length} commit(s), e.g. ${late[0].c.repoName} ${late[0].c.sha.slice(0, 8)} at ${late[0].c.aI.slice(11, 16)}; last record from their machine: ${late[0].last ? new Date(late[0].last).toISOString().slice(0, 16).replace('T', ' ') + ' UTC' : 'none in range'}`);
+  }
+  for (const e of p.system) if (e.event !== 'day_start' && e.event !== 'heartbeat') flag(day, person, e.event === 'uninstall' ? 'Recorder UNINSTALLED' : 'Recorder installed', `${e.ts.slice(11, 16)} on ${e.host}`);
 }
 
 // ---------- 8. HTML ----------
@@ -257,7 +279,7 @@ for (const day of dayList) {
   for (const person of [...new Set(items.map((s) => s.person))].sort()) {
     redHtml += `<div class="redp"><h4>${esc(person)}</h4>`;
     for (const s of items.filter((x) => x.person === person)) {
-      redHtml += `<div class="card red srch"><div class="ch"><b>${hm(s.startTs)}-${hm(s.endTs)}</b> <span class="acct">Claude: ${esc(s.acctLabel)}</span> <span class="mut">${esc(s.host)} · ${esc(s.email)} · session ${esc(String(s.sid).slice(0, 8))}</span> <a href="#${aid(s.id)}">detail</a></div>
+      redHtml += `<div class="card red srch"><div class="ch"><b>${hm(s.startTs)}-${hm(s.endTs)}</b> <span class="acct">Claude: ${esc(s.acctLabel)}</span><span class="acct">${esc(s.via)}</span> <span class="mut">${esc(s.host)} · ${esc(s.email)} · session ${esc(String(s.sid).slice(0, 8))}</span> <a href="#${aid(s.id)}">detail</a></div>
 <div>${locLine(s)}</div><ul class="reasons">${s.red.map((r) => `<li><span class="tag bad">${KIND[r.kind]}</span> <span class="t">${hm(r.ts)}</span> <code>${esc(r.text)}</code></li>`).join('')}</ul>
 <details><summary>Prompts in this session (${s.prompts.length})</summary>${promptList(s)}</details></div>`;
     }
@@ -296,6 +318,9 @@ const acctChip = known.length
   ? `<span class="chip ${unknownAccts.length ? 'bad' : ''}">Unknown Claude accounts: ${unknownAccts.length}</span>`
   : `<span class="chip warn">Claude accounts seen (fill knownAccounts): ${esc([...acctSeen.values()].join(' | ') || 'none')}</span>`;
 
+const machHtml = '<table><tr><th>Machine</th><th>People</th><th>Last record</th><th>Last heartbeat</th><th>Recorder version</th><th>Hooks installed</th><th>15-min sweep scheduled</th></tr>' +
+  [...machines.values()].sort((a, b) => a.host.localeCompare(b.host)).map((m) => { const hb = m.hb && m.hb.payload || {}; const stale = !m.hb || Date.parse(m.hb.ts) < NOW.getTime() - 24 * 3600000;
+    return `<tr class="srch"><td>${esc(m.host)}</td><td>${esc([...m.people].join(', '))}</td><td>${esc(m.last.ts.slice(0, 16).replace('T', ' '))}</td><td class="${stale ? 'badc' : ''}">${m.hb ? esc(m.hb.ts.slice(0, 16).replace('T', ' ')) : 'never'}</td><td>${esc(hb.version || '')}</td><td class="${m.hb && !hb.hooks_installed ? 'badc' : ''}">${m.hb ? (hb.hooks_installed ? 'yes' : 'NO') : ''}</td><td class="${m.hb && !hb.scheduler ? 'badc' : ''}">${m.hb ? (hb.scheduler ? 'yes' : 'NO') : ''}</td></tr>`; }).join('') + '</table>';
 const commitLi = (c) => `<li class="srch"><span class="t">${c.aI.slice(11, 16)}</span> <code>${c.sha.slice(0, 8)}</code> <b>${esc(c.repoName)}</b> ${esc(c.subject)} <span class="mut">${esc(c.email)}</span></li>`;
 let detailHtml = '', nav = '';
 for (const day of dayList) {
@@ -305,7 +330,7 @@ for (const day of dayList) {
   for (const p of people) {
     const np = p.sessions.reduce((n, s) => n + s.prompts.length, 0), nc = p.sessions.reduce((n, s) => n + s.cmds.length, 0), ncm = p.sessions.reduce((n, s) => n + s.commits.length, 0) + p.loose.length;
     detailHtml += `<div class="person" id="${aid('d' + day + p.person)}"><h4>${esc(p.person)} <span class="mut">${p.sessions.length} sessions · ${np} prompts · ${nc} commands · ${ncm} commits</span></h4>`;
-    if (p.system.length) detailHtml += `<p class="mut">${p.system.map((e) => `${hm(e.ts)} ${esc(e.event)} on ${esc(e.host)}`).join(' · ')}</p>`;
+    if (p.system.some((e) => e.event !== 'heartbeat')) detailHtml += `<p class="mut">${p.system.filter((e) => e.event !== 'heartbeat').map((e) => `${hm(e.ts)} ${esc(e.event)} on ${esc(e.host)}`).join(' · ')}</p>`;
     for (const s of p.sessions.sort((a, b) => a.start - b.start)) {
       const badges = (s.red.length ? `<span class="tag bad">${s.red.length} outside</span>` : '') + (s.unstamped ? '<span class="tag warn">UNSTAMPED</span>' : '') + (s.night ? '<span class="tag warn">night</span>' : '');
       const tl = s.events.filter((e) => e.event === 'UserPromptSubmit' || (e.payload && (e.payload.command || e.payload.path || e.payload.url))).map((e) => {
@@ -314,7 +339,7 @@ for (const day of dayList) {
         if (pl.command) return `<li class="srch"><span class="t">${hm(e.ts)}</span><span class="tag">${esc(pl.tool)}</span><code>${esc(pl.command)}</code>${e.cls === 'out' ? ' <span class="mut">in ' + esc(e.remote || e.cwd) + '</span>' : ''}</li>`;
         return `<li class="srch"><span class="t">${hm(e.ts)}</span><span class="tag">${esc(pl.tool)}</span><span class="mut">${esc(pl.path || pl.url)}</span></li>`;
       }).join('');
-      detailHtml += `<details class="card" id="${aid(s.id)}"><summary><b>${hm(s.startTs)}-${hm(s.endTs)}</b> (${mins((s.end - s.start) / 60000)}) ${badges} <span class="acct">Claude: ${esc(s.acctLabel)}</span> <span class="mut">${esc(s.host)} · ${s.prompts.length} prompts · ${s.cmds.length} commands · ${s.commits.length} commits</span><div>${locLine(s)}</div></summary>
+      detailHtml += `<details class="card" id="${aid(s.id)}"><summary><b>${hm(s.startTs)}-${hm(s.endTs)}</b> (${mins((s.end - s.start) / 60000)}) ${badges} <span class="acct">Claude: ${esc(s.acctLabel)}</span><span class="acct">${esc(s.via)}</span> <span class="mut">${esc(s.host)} · ${s.prompts.length} prompts · ${s.cmds.length} commands · ${s.commits.length} commits</span><div>${locLine(s)}</div></summary>
 ${s.commits.length ? `<h5>Commits matched to this session</h5><ul class="commits">${s.commits.map(commitLi).join('')}</ul>` : ''}<h5>Timeline</h5><ol class="tl">${tl || '<li class="mut">No prompts or commands.</li>'}</ol></details>`;
     }
     if (p.loose.length) detailHtml += `<div class="card warnc"><h5>Commits with no logged session</h5><ul class="commits">${p.loose.map(commitLi).join('')}</ul></div>`;
@@ -343,12 +368,13 @@ ol,ul{padding-left:20px}.tl li,.prompts li{margin:4px 0}table{border-collapse:co
 .acct{font-size:12px;padding:1px 7px;border-radius:6px;border:1px solid var(--line);margin-right:6px}.hide{display:none!important}@media (max-width:760px){nav{display:none}}
 </style></head><body>
 <header><h1>Developer Work Log</h1><span class="chip ${redCount ? 'bad' : ''}">Outside work: ${redCount} in ${redSessions.length} sessions</span>${acctChip}<span class="chip ${seen.incidents.length ? 'bad' : ''}">Log tampering: ${seen.incidents.length}</span><span class="chip ${otherFlags.length ? 'warn' : ''}">Other flags: ${otherFlags.length}</span><span class="chip">${totals.sessions} sessions · ${totals.prompts} prompts · ${totals.commands} commands · ${totals.commits} commits</span><input id="q" placeholder="Search prompts, commands, repos, people..."></header>
-<div class="wrap"><nav><b>Days</b><ul><li><a href="#outside">Outside work</a></li><li><a href="#tamper">Tampering</a></li><li><a href="#flags">Other flags</a></li><li><a href="#summary">Allowlist summary</a></li><li><a href="#accounts">Claude accounts</a></li></ul><ul>${nav}</ul></nav><main>
+<div class="wrap"><nav><b>Days</b><ul><li><a href="#outside">Outside work</a></li><li><a href="#tamper">Tampering</a></li><li><a href="#flags">Other flags</a></li><li><a href="#summary">Allowlist summary</a></li><li><a href="#machines">Machines</a></li><li><a href="#accounts">Claude accounts</a></li></ul><ul>${nav}</ul></nav><main>
 <p class="mut">${sinceDay} to ${NOW.toISOString().slice(0, 10)} · generated ${esc(new Date().toISOString().slice(0, 16).replace('T', ' '))} UTC · allowlist: ${esc((cfg.allowlist || []).join(', '))}${warnings.length ? '<br><b>Warnings:</b> ' + warnings.map(esc).join('; ') : ''}</p>
 <section id="outside"><h2 class="bad">Outside work: red flags</h2><p class="mut">${Object.entries(KIND).map(([k, v]) => `${v}: <b>${kindCount[k]}</b>`).join(' · ')}</p>${redHtml || '<p class="ok">No work outside the allowed repositories.</p>'}</section>
 <section id="tamper"><h2 class="${seen.incidents.length ? 'bad' : ''}">Log tampering</h2>${tamperHtml}</section>
 <section id="flags"><h2>Other flags</h2>${groupFlags(otherFlags)}</section>
 <section id="summary"><h2>Allowlist summary (per person, per day)</h2>${sumHtml}</section>
+<section id="machines"><h2>Machines (is the recorder alive?)</h2>${machHtml}</section>
 <section id="accounts"><h2>Claude accounts (per account, per day)</h2>${acctHtml}</section>
 <section id="detail"><h2>Daily detail</h2>${detailHtml || '<p class="mut">No activity in this range.</p>'}</section>
 </main></div>

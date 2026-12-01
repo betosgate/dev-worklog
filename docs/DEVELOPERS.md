@@ -5,7 +5,8 @@ work done with Claude Code on each computer, so the owner can see who did what,
 in which repository, and when. It is part of your work on company systems.
 
 It costs nothing and uses no Claude tokens. It does not slow Claude Code down:
-it runs in the background after each step.
+it runs in the background after each step. It covers Claude Code in the terminal,
+in VS Code and in the Claude desktop app's Code tab.
 
 ## Install once (5 minutes)
 
@@ -67,6 +68,12 @@ Obvious secrets (API keys like `sk-...`, `AKIA...`, `ghp_...`, private keys,
 `password=...`, `Authorization: Bearer ...`) are replaced with `[REDACTED]`
 before anything is saved. Still: do not paste secrets into prompts.
 
+Every 15 minutes a scheduled job (macOS LaunchAgent, Linux crontab, Windows Task
+Scheduler; no admin rights) also reads Claude Code's own session files for anything
+the hooks missed (only prompts, commands and file paths, as above) and sends a
+small heartbeat (computer name, time, recorder version, whether the hooks and the
+job are installed).
+
 Each record goes into a local queue (`~/.dev-worklog/queue`) and is pushed every
 few minutes, and at the end of each session, to your own branch `log/<your-name>`
 in the company log repository. If you are offline, it waits and sends later.
@@ -84,7 +91,8 @@ hooks point to your Node program.
 ## Uninstall
 
 `bash ~/.dev-worklog/tool/install/uninstall.sh` (Windows: `~\.dev-worklog\tool\install\uninstall.ps1`).
-This removes the hooks and `/start-day`, and sends one last "uninstalled" record.
+This removes the hooks, the 15-minute job and `/start-day`, and sends one last
+"uninstalled" record.
 The owner sees it, and also sees commits that have no recorded session.
 
 ## Check that it works

@@ -3,6 +3,7 @@
 //   node worklog.js hook            <- called by Claude Code hooks, JSON on stdin
 //   node worklog.js stamp <name>    <- called by /start-day
 //   node worklog.js sync            <- pushes the queue to your branch log/<name> in the log repo
+//   node worklog.js sweep           <- run by the OS scheduler every 15 min: transcripts + heartbeat + push
 //   node worklog.js install [--logs URL] [--tool URL]  <- one-time setup (run by install/install.sh|ps1)
 //   node worklog.js uninstall
 //   node worklog.js status
@@ -19,6 +20,10 @@ const TOOL_URL = process.env.DEV_WORKLOG_TOOL_URL || 'https://github.com/betosga
 const LOGS_URL = process.env.DEV_WORKLOG_LOGS_URL || 'https://github.com/betosgate/dev-worklog-logs.git';
 const STAMP = path.join(BASE, 'stamp.json'), LASTSYNC = path.join(BASE, 'last-sync'), ERRLOG = path.join(BASE, 'errors.log');
 const MARK = '.dev-worklog/recorder/worklog.js';
+const VERSION = '2026.12.01.3';
+const HOOK_INDEX = path.join(BASE, 'hook-index.txt'), SWEEP_STATE = path.join(BASE, 'sweep-state.json');
+const TASK_NAME = process.env.DEV_WORKLOG_TASK_NAME || 'DevWorklogSweep'; // Windows scheduled task
+const PLIST_LABEL = 'com.devworklog.sweep', CRON_MARK = '# dev-worklog-sweep';
 const SYNC_EVERY_MS = 10 * 60 * 1000, SYNC_ON_STOP_MS = 60 * 1000;
 const GIT_ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', GIT_ASKPASS: '', SSH_ASKPASS: '' };
 
@@ -151,7 +156,7 @@ function buildEvent(input) {
   const cwd = input.cwd || process.cwd();
   const gi = gitInfo(cwd), id = identity();
   const rec = {
-    v: 1, id: crypto.randomBytes(8).toString('hex'), ts: isoLocal(), event: ev,
+    v: 1, id: crypto.randomBytes(8).toString('hex'), ts: isoLocal(), event: ev, source: 'hook',
     name: id.name, stamped: id.stamped, email: gi.email || tryGit(['config', '--global', '--get', 'user.email']) || '',
     host: host(), session_id: input.session_id || null, cwd,
     root: gi.root || null, remote: gi.remote || null, branch: gi.branch || null,
@@ -227,6 +232,7 @@ function hook() {
       const input = JSON.parse(buf || '{}');
       if (['UserPromptSubmit', 'UserPromptExpansion'].includes(input.hook_event_name)) stampFromInput(input);
       appendQueue(buildEvent(input));
+      indexHookEvent(input);
       const ev = input.hook_event_name, since = msSinceSync();
       if (since > SYNC_EVERY_MS || ((ev === 'Stop' || ev === 'SessionEnd') && since > SYNC_ON_STOP_MS)) {
         try { fs.writeFileSync(LASTSYNC, isoLocal()); } catch {}
@@ -236,6 +242,185 @@ function hook() {
     clearTimeout(kill);
     process.exit(0);
   });
+}
+
+// ---------- dedupe index: what the hooks already recorded (so the sweep skips it) ----------
+const h8 = (s) => crypto.createHash('sha1').update(String(s || '').trim().slice(0, 4000)).digest('hex').slice(0, 16);
+function indexHookEvent(input) {
+  const sid = input.session_id, ti = input.tool_input || {};
+  let line = null;
+  if (input.hook_event_name === 'UserPromptSubmit') line = `P\t${sid}\t${h8(input.prompt)}`;
+  else if (input.hook_event_name === 'PostToolUse') line = `T\t${sid}\t${h8(input.tool_name + ':' + (ti.command || ti.file_path || ti.notebook_path || ''))}`;
+  else if (input.hook_event_name === 'SessionStart') line = `S\t${sid}\t-`;
+  if (!line || !sid) return;
+  try {
+    fs.appendFileSync(HOOK_INDEX, line + '\n');
+    if (fs.statSync(HOOK_INDEX).size > 2 * 1024 * 1024) { const l = fs.readFileSync(HOOK_INDEX, 'utf8').split('\n'); fs.writeFileSync(HOOK_INDEX, l.slice(Math.floor(l.length / 2)).join('\n')); }
+  } catch {}
+}
+
+// ---------- sweep: read Claude Code transcripts for anything the hooks missed ----------
+// Format handled: the Claude Code session transcript (.jsonl, one JSON object per line) as written
+// under ~/.claude/projects/<folder>/<session>.jsonl. Lines used: type "user" with a string (or text)
+// message = a prompt; type "assistant" tool_use blocks = Bash/PowerShell commands and file paths.
+// Assistant text, thinking, tool results and file contents are never read into a record.
+function transcriptFiles() {
+  const roots = [path.join(CLAUDE, 'projects')];
+  const desk = process.platform === 'darwin' ? path.join(os.homedir(), 'Library', 'Application Support', 'Claude')
+    : process.platform === 'win32' ? path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'Claude') : null;
+  if (desk) roots.push(desk); // Claude desktop app: used only if it holds Claude Code transcripts
+  const out = [];
+  const walk = (dir, depth) => {
+    if (depth > 6 || out.length > 5000) return;
+    let ents; try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of ents) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) { if (!/^(node_modules|Cache|Code Cache|GPUCache|blob_storage|IndexedDB|Local Storage|Session Storage|Crashpad|logs)$/i.test(e.name)) walk(p, depth + 1); }
+      else if (e.name.endsWith('.jsonl')) out.push(p);
+    }
+  };
+  for (const r of roots) walk(r, 0);
+  return out;
+}
+function isTranscript(file) { // first parseable lines must look like Claude Code transcript lines
+  let fd; try { fd = fs.openSync(file, 'r'); const b = Buffer.alloc(65536); const n = fs.readSync(fd, b, 0, b.length, 0);
+    for (const l of b.slice(0, n).toString('utf8').split('\n').slice(0, 30)) { try { const j = JSON.parse(l); if (j && j.sessionId && ['user', 'assistant', 'system', 'summary', 'mode', 'permission-mode', 'session-owner', 'file-history-snapshot'].includes(j.type)) return true; } catch {} }
+    return false; } catch { return false; } finally { if (fd !== undefined) try { fs.closeSync(fd); } catch {} }
+}
+function sweep() {
+  const state = readJSON(SWEEP_STATE, { files: {} });
+  const firstRun = !state.started; state.started = state.started || isoLocal();
+  const idx = new Set(); try { for (const l of fs.readFileSync(HOOK_INDEX, 'utf8').split('\n')) if (l) idx.add(l); } catch {}
+  const hookedSession = (sid) => idx.has(`S\t${sid}\t-`);
+  const since = Date.now() - 2 * 86400000; // on first sight of a file, only the last 2 days
+  let added = 0, files = 0, skipped = 0;
+  for (const f of transcriptFiles()) {
+    let st; try { st = fs.statSync(f); } catch { continue; }
+    const prev = state.files[f];
+    if (prev && prev.size === st.size) continue;
+    if (!prev && st.mtimeMs < since) { state.files[f] = { size: st.size, off: st.size }; continue; }
+    if (!prev && !isTranscript(f)) { state.files[f] = { size: st.size, off: st.size, unknown: true }; skipped++; continue; }
+    if (prev && prev.unknown) { state.files[f] = { ...prev, size: st.size, off: st.size }; continue; }
+    let off = prev && prev.off <= st.size ? prev.off : 0;
+    const fd = fs.openSync(f, 'r'); const buf = Buffer.alloc(st.size - off); fs.readSync(fd, buf, 0, buf.length, off); fs.closeSync(fd);
+    const text = buf.toString('utf8'), lastNl = text.lastIndexOf('\n');
+    if (lastNl < 0) continue; // no complete line yet
+    state.files[f] = { size: st.size, off: off + Buffer.byteLength(text.slice(0, lastNl + 1)) };
+    files++;
+    for (const line of text.slice(0, lastNl).split('\n')) {
+      let j; try { j = JSON.parse(line); } catch { continue; }
+      if (!j || !j.sessionId || !j.timestamp || !j.message || j.isMeta) continue;
+      const t = Date.parse(j.timestamp); if (!(t > since) && !prev) continue;
+      const mk = (event, payload, key) => {
+        if (idx.has(key)) return;
+        const rec = buildEvent({ hook_event_name: event, session_id: j.sessionId, cwd: j.cwd || undefined });
+        const d = new Date(t); rec.ts = isoLocal(d); rec.source = 'sweep';
+        if (rec.ts.slice(0, 10) !== today()) { rec.name = 'UNSTAMPED'; rec.stamped = false; }
+        if (j.gitBranch) rec.branch = j.gitBranch;
+        if (j.entrypoint) rec.surface = j.entrypoint;
+        rec.payload = payload; appendQueue(rec); idx.add(key); added++;
+      };
+      const c = j.message.content;
+      if (j.type === 'user') {
+        const txt = typeof c === 'string' ? c : Array.isArray(c) && c.every((x) => x.type === 'text' || x.type === 'image') ? c.filter((x) => x.type === 'text').map((x) => x.text).join('\n') : null;
+        if (!txt || /^\s*<(local-command|system-reminder|command-stdout)/.test(txt)) continue;
+        const sd = txt.match(/<command-name>\/?start-day<\/command-name>[\s\S]*?<command-args>([^<]+)<\/command-args>/) || txt.match(/^\s*\/start-day\s+(.+?)\s*$/m);
+        if (sd && isoLocal(new Date(t)).slice(0, 10) === today()) stamp(sd[1], j.sessionId, true); // /start-day typed where hooks did not run
+        mk('UserPromptSubmit', { prompt: redact(txt).slice(0, 100000) }, `P\t${j.sessionId}\t${h8(txt)}`);
+      } else if (j.type === 'assistant' && Array.isArray(c)) {
+        for (const b of c) {
+          if (b.type !== 'tool_use' || !b.input) continue;
+          const ti = b.input, p = { tool: b.name };
+          if (b.name === 'Bash' || b.name === 'PowerShell') { if (!ti.command) continue; p.command = redact(String(ti.command)).slice(0, 20000); }
+          else if (ti.file_path || ti.notebook_path) p.path = String(ti.file_path || ti.notebook_path);
+          else continue;
+          if (p.path && j.cwd) { const gi = gitInfo(j.cwd); if (gi.root) p.outside_root = outsideRoot(path.resolve(j.cwd, p.path), gi.root); }
+          if (p.command && j.cwd) { const cdt = cdTargets(String(ti.command), j.cwd); if (cdt.length) p.cd = cdt; }
+          mk('PostToolUse', p, `T\t${j.sessionId}\t${h8(b.name + ':' + (ti.command || ti.file_path || ti.notebook_path || ''))}`);
+        }
+      }
+    }
+  }
+  fs.mkdirSync(BASE, { recursive: true });
+  fs.writeFileSync(SWEEP_STATE, JSON.stringify(state));
+  heartbeat({ swept_events: added, swept_files: files, unknown_files: skipped, first_run: firstRun });
+  return { added, files, skipped, sync: sync() };
+}
+function hooksInstalled() { try { return fs.readFileSync(path.join(CLAUDE, 'settings.json'), 'utf8').includes(MARK); } catch { return false; } }
+function heartbeat(extra) {
+  const rec = buildEvent({ hook_event_name: 'heartbeat', cwd: os.homedir() });
+  rec.source = 'sweep';
+  rec.payload = { version: VERSION, hooks_installed: hooksInstalled(), scheduler: schedulerPresent(), platform: process.platform, ...extra };
+  appendQueue(rec);
+}
+
+// ---------- OS scheduler: run "sweep" every 15 minutes (no admin rights) ----------
+const nodeBin = () => process.execPath;
+const installedScript = () => path.join(BASE, 'recorder', 'worklog.js');
+function schedulerPlan(platform = process.platform) {
+  const node = nodeBin(), script = installedScript();
+  if (platform === 'darwin') {
+    const file = path.join(os.homedir(), 'Library', 'LaunchAgents', PLIST_LABEL + '.plist');
+    const pathEnv = [path.dirname(node), '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin'].join(':');
+    const x = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;');
+    const plist = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>${PLIST_LABEL}</string>
+  <key>ProgramArguments</key><array><string>${x(node)}</string><string>${x(script)}</string><string>sweep</string></array>
+  <key>StartInterval</key><integer>900</integer>
+  <key>RunAtLoad</key><true/>
+  <key>EnvironmentVariables</key><dict><key>PATH</key><string>${x(pathEnv)}</string></dict>
+  <key>StandardOutPath</key><string>/dev/null</string><key>StandardErrorPath</key><string>/dev/null</string>
+</dict></plist>
+`;
+    return { kind: 'launchd', file, content: plist };
+  }
+  if (platform === 'win32') {
+    const vbs = path.join(BASE, 'sweep.vbs'); // runs node hidden (no console window every 15 min)
+    const content = `CreateObject("WScript.Shell").Run """${node}"" ""${script}"" sweep", 0, False\r\n`;
+    return { kind: 'schtasks', file: vbs, content, args: ['/create', '/f', '/tn', TASK_NAME, '/sc', 'minute', '/mo', '15', '/tr', `wscript.exe "${vbs}"`] };
+  }
+  return { kind: 'cron', line: `*/15 * * * * "${node}" "${script}" sweep >/dev/null 2>&1 ${CRON_MARK}` };
+}
+function run(cmd, args, input) { return cp.spawnSync(cmd, args, { input, encoding: 'utf8', timeout: 20000, windowsHide: true }); }
+function installScheduler() {
+  const plan = schedulerPlan();
+  if (process.env.DEV_WORKLOG_NO_SCHEDULER) return 'skipped (test)';
+  if (plan.kind === 'launchd') {
+    fs.mkdirSync(path.dirname(plan.file), { recursive: true }); fs.writeFileSync(plan.file, plan.content);
+    const uid = String(process.getuid ? process.getuid() : '');
+    run('launchctl', ['bootout', `gui/${uid}`, plan.file]);
+    const r = run('launchctl', ['bootstrap', `gui/${uid}`, plan.file]);
+    if (r.status !== 0) run('launchctl', ['load', '-w', plan.file]);
+    return 'launchd ' + plan.file;
+  }
+  if (plan.kind === 'schtasks') {
+    fs.mkdirSync(BASE, { recursive: true }); fs.writeFileSync(plan.file, plan.content);
+    const r = run('schtasks', plan.args);
+    if (r.status !== 0) throw new Error('schtasks: ' + (r.stderr || r.stdout));
+    return 'Task Scheduler task ' + TASK_NAME;
+  }
+  const cur = run('crontab', ['-l']);
+  const lines = (cur.status === 0 ? cur.stdout : '').split('\n').filter((l) => l && !l.includes(CRON_MARK));
+  const r = run('crontab', ['-'], lines.concat(plan.line).join('\n') + '\n');
+  if (r.status !== 0) throw new Error('crontab: ' + (r.stderr || 'not available'));
+  return 'crontab line';
+}
+function removeScheduler() {
+  if (process.env.DEV_WORKLOG_NO_SCHEDULER) return;
+  const plan = schedulerPlan();
+  if (plan.kind === 'launchd') { run('launchctl', ['bootout', `gui/${process.getuid ? process.getuid() : ''}`, plan.file]); run('launchctl', ['unload', plan.file]); fs.rmSync(plan.file, { force: true }); }
+  else if (plan.kind === 'schtasks') { run('schtasks', ['/delete', '/f', '/tn', TASK_NAME]); fs.rmSync(plan.file, { force: true }); }
+  else { const cur = run('crontab', ['-l']); if (cur.status === 0) run('crontab', ['-'], cur.stdout.split('\n').filter((l) => l && !l.includes(CRON_MARK)).join('\n') + '\n'); }
+}
+function schedulerPresent() {
+  try {
+    const plan = schedulerPlan();
+    if (plan.kind === 'launchd') return fs.existsSync(plan.file);
+    if (plan.kind === 'schtasks') return run('schtasks', ['/query', '/tn', TASK_NAME]).status === 0;
+    const cur = run('crontab', ['-l']); return cur.status === 0 && cur.stdout.includes(CRON_MARK);
+  } catch { return false; }
 }
 
 // ---------- sync: queue -> outbox -> commit on log/<name> -> fast-forward push ----------
@@ -422,6 +607,8 @@ function install(args) {
   const settingsFile = editSettings(true);
   console.log('Hooks merged into ' + settingsFile + ' (backup saved next to it).');
   console.log('Installed /start-day at ' + writeSkill());
+  try { console.log('Scheduled sweep every 15 minutes: ' + installScheduler()); }
+  catch (e) { console.log('WARNING: could not schedule the 15-minute sweep (' + e.message.trim() + '). Hooks still record.'); }
   return selfTest(dest);
 }
 function selfTest(script) {
@@ -441,6 +628,7 @@ function uninstall() {
     const rec = buildEvent({ hook_event_name: 'uninstall', cwd: process.cwd() });
     appendQueue(rec); sync();
   } catch (e) { logErr('uninstall', e); }
+  try { removeScheduler(); console.log('Removed the scheduled sweep.'); } catch (e) { logErr('uninstall scheduler', e); }
   console.log('Hooks removed from ' + editSettings(false));
   fs.rmSync(path.join(CLAUDE, 'skills', 'start-day'), { recursive: true, force: true });
   console.log('Removed /start-day. The folder ' + BASE + ' is left in place (delete it by hand if you want).');
@@ -456,14 +644,15 @@ else if (cmd === 'hook') {
   try {
     if (cmd === 'stamp') stamp(args.join(' '));
     else if (cmd === 'sync') console.log(sync());
+    else if (cmd === 'sweep') console.log(JSON.stringify(sweep()));
     else if (cmd === 'install') process.exitCode = install(args) ? 0 : 1;
     else if (cmd === 'uninstall') uninstall();
-    else if (cmd === 'refresh') { editSettings(true); writeSkill(); } // run by self-update with the new version
+    else if (cmd === 'refresh') { editSettings(true); writeSkill(); try { installScheduler(); } catch (e) { logErr('refresh scheduler', e); } } // run by self-update with the new version
     else if (cmd === 'update') console.log(selfUpdate(true));
     else if (cmd === 'account') console.log(JSON.stringify(readClaudeAccount()));
     else if (cmd === 'status') console.log(JSON.stringify({ base: BASE, stamp: readJSON(STAMP, null), identity: identity(), lastSync: tryRead(LASTSYNC), queued: fs.existsSync(QUEUE) ? fs.readdirSync(QUEUE) : [], outbox: fs.existsSync(OUTBOX) ? fs.readdirSync(OUTBOX) : [] }, null, 2));
-    else console.log('usage: worklog.js hook|stamp <name>|sync|update|account|install [--logs URL] [--tool URL]|uninstall|status');
+    else console.log('usage: worklog.js hook|stamp <name>|sync|sweep|update|account|install [--logs URL] [--tool URL]|uninstall|status');
   } catch (e) { console.error('dev-worklog: ' + e.message); process.exitCode = cmd === 'stamp' ? 0 : 1; }
 }
 function tryRead(f) { try { return fs.readFileSync(f, 'utf8'); } catch { return null; } }
-module.exports = { redact, buildEvent, cdTargets };
+module.exports = { redact, buildEvent, cdTargets, schedulerPlan, VERSION };
